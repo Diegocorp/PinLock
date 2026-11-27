@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from mullvad_locker import crypto
+from pinlock import crypto
 
 FAST = dict(time_cost=1, memory_cost=64, parallelism=1)
 

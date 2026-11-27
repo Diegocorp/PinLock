@@ -1,8 +1,9 @@
-"""Win32 helpers: find/launch/hide/close Mullvad, idle time, monitors, hotkey thread.
+"""Win32 helpers: find/launch/hide/close protected apps, idle time, monitors,
+hotkey and minimize hooks.
 
-Mullvad is identified by the full image path of its processes (not by the PID
-we launched), so this also covers an already-running browser and every window
-it owns.
+An app is identified by the full image path of its processes (not by the PID
+we launched), so this also covers an app that was already running and every
+window it owns.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -20,7 +22,9 @@ from typing import Callable
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-BROWSER_WINDOW_CLASS = "MozillaWindowClass"
+# Short-lived popups that are not app content; hiding and later re-showing
+# them would only leave stale tooltips or menus on screen.
+_IGNORED_CLASSES = frozenset({"tooltips_class32", "#32768", "SysShadow", "IME", "MSCTFIME UI"})
 
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -90,6 +94,8 @@ user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 
 
 def _norm(path: str) -> str:
@@ -119,7 +125,24 @@ def _same_file(image: str, target: str) -> bool:
         return False
 
 
-def find_browser_pids(exe_path: str) -> set[int]:
+_VERSIONED_DIR = re.compile(r"^app-\d[\w.\-]*$", re.IGNORECASE)
+
+
+def _same_app(image: str, target: str) -> bool:
+    r"""Same file, or the same program in another versioned folder of an app
+    that updates itself into app-<version> folders (Discord, Slack, ...):
+    ...\Discord\app-1.0.9\Discord.exe matches ...\Discord\app-1.0.10\Discord.exe."""
+    if _same_file(image, target):
+        return True
+    img, tgt = os.path.normcase(image), target
+    img_dir, tgt_dir = os.path.dirname(img), os.path.dirname(tgt)
+    return (os.path.basename(img) == os.path.basename(tgt)
+            and bool(_VERSIONED_DIR.match(os.path.basename(img_dir)))
+            and bool(_VERSIONED_DIR.match(os.path.basename(tgt_dir)))
+            and os.path.dirname(img_dir) == os.path.dirname(tgt_dir))
+
+
+def find_app_pids(exe_path: str) -> set[int]:
     """PIDs of every running process whose image is *exe_path*.
 
     realpath resolves 8.3 names, junctions and symlinks in the configured path;
@@ -138,7 +161,7 @@ def find_browser_pids(exe_path: str) -> set[int]:
         while ok:
             if os.path.normcase(entry.szExeFile) == target_name:
                 image = process_image_path(entry.th32ProcessID)
-                if image and _same_file(image, target):
+                if image and _same_app(image, target):
                     pids.add(entry.th32ProcessID)
             ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
     finally:
@@ -158,19 +181,69 @@ def window_class(hwnd: int) -> str:
     return buf.value
 
 
-def browser_windows(pids: set[int], *, include_hidden: bool = False) -> list[int]:
-    """Top-level, unowned Mullvad windows belonging to *pids*."""
+def _has_area(hwnd: int) -> bool:
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    return rect.right > rect.left and rect.bottom > rect.top
+
+
+def is_main_window(hwnd: int) -> bool:
+    """Unowned top-level window (what has a taskbar button and gets minimized)."""
+    return not user32.GetWindow(hwnd, GW_OWNER)
+
+
+def app_windows(pids: set[int], *, include_hidden: bool = False,
+                main_only: bool = False) -> list[int]:
+    """Top-level windows of *pids*, top-most first.
+
+    By default: every visible window with some area (main windows, dialogs,
+    tool palettes), so hiding them leaves nothing of the app on screen.
+    """
     found: list[int] = []
     if not pids:
         return found
 
     @WNDENUMPROC
     def callback(hwnd: int, _lparam: int) -> bool:
-        if (window_pid(hwnd) in pids
-                and (include_hidden or user32.IsWindowVisible(hwnd))
-                and not user32.GetWindow(hwnd, GW_OWNER)
-                and window_class(hwnd) == BROWSER_WINDOW_CLASS):
-            found.append(hwnd)
+        if window_pid(hwnd) not in pids:
+            return True
+        if not include_hidden and not (user32.IsWindowVisible(hwnd) and _has_area(hwnd)):
+            return True
+        if main_only and not is_main_window(hwnd):
+            return True
+        if window_class(hwnd) in _IGNORED_CLASSES:
+            return True
+        found.append(hwnd)
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return found
+
+
+def owned_windows(owners: set[int], pids: set[int] | None = None) -> list[int]:
+    """Visible windows owned (directly or via other owned windows) by any of
+    *owners*: dialogs and tool palettes that Windows shows again when their
+    owner is restored, even if the owner itself is hidden."""
+    found: list[int] = []
+    if not owners:
+        return found
+
+    @WNDENUMPROC
+    def callback(hwnd: int, _lparam: int) -> bool:
+        if hwnd in owners or not user32.IsWindowVisible(hwnd):
+            return True
+        if pids is not None and window_pid(hwnd) not in pids:
+            return True
+        owner = user32.GetWindow(hwnd, GW_OWNER)
+        for _ in range(16):  # owner chains are short; guard against loops
+            if not owner:
+                break
+            if owner in owners:
+                if window_class(hwnd) not in _IGNORED_CLASSES:
+                    found.append(hwnd)
+                break
+            owner = user32.GetWindow(owner, GW_OWNER)
         return True
 
     user32.EnumWindows(callback, 0)
@@ -182,24 +255,49 @@ def is_visible(hwnd: int) -> bool:
 
 
 def hide_windows(hwnds: list[int]) -> list[int]:
-    """Hide windows (removes their taskbar buttons). Returns the ones hidden."""
+    """Hide windows (removes their taskbar buttons). Returns the ones asked to hide.
+
+    Asynchronous: a busy or hung app must never freeze PinLock. Whether a hide
+    really took effect is checked later (see App._enforce_hidden)."""
     hidden = []
     for hwnd in hwnds:
         if user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd):
-            user32.ShowWindow(hwnd, SW_HIDE)
+            user32.ShowWindowAsync(hwnd, SW_HIDE)
             hidden.append(hwnd)
     return hidden
 
 
 def show_windows(hwnds: list[int]) -> None:
-    """Show hidden windows (given top-most first) and focus the top one."""
+    """Show hidden windows (given top-most first) and focus the top main window."""
     shown = [h for h in hwnds if user32.IsWindow(h)]
     for hwnd in reversed(shown):
-        user32.ShowWindow(hwnd, SW_SHOW)
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-    if shown:
-        user32.SetForegroundWindow(shown[0])
+        user32.ShowWindowAsync(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
+    mains = [h for h in shown if is_main_window(h)]
+    if mains or shown:
+        user32.SetForegroundWindow((mains or shown)[0])
+
+
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+WS_CAPTION = 0x00C00000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+
+
+def is_transient(hwnd: int) -> bool:
+    """Tooltips, menus, notification popups and similar short-lived windows.
+
+    They are hidden while an app is locked but never shown again by PinLock:
+    the app re-creates them when it needs them, and showing a stale one would
+    leave it stuck on screen. Main (unowned, non-tool) windows are never
+    transient, so an app's real windows always come back."""
+    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+    if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE):
+        return True
+    style = user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+    return not is_main_window(hwnd) and (style & WS_CAPTION) != WS_CAPTION
 
 
 def _terminate(pid: int) -> None:
@@ -213,29 +311,45 @@ def _terminate(pid: int) -> None:
         kernel32.CloseHandle(handle)
 
 
-def close_browser(exe_path: str, grace_s: float = 3.0) -> bool:
-    """Ask every Mullvad window to close, then terminate what is left.
+def close_app(exe_path: str, hidden: list[int] | tuple[int, ...] = (),
+              grace_s: float = 3.0) -> bool:
+    """Ask the app's main windows (and *hidden*, the ones we hid) to close,
+    then terminate whatever is still running after *grace_s*: a "save
+    changes?" prompt, a hung app, or one that only hides in the tray.
 
-    Returns True if no Mullvad process remains afterwards.
+    Returns True if no process of the app remains afterwards.
     """
-    pids = find_browser_pids(exe_path)
+    pids = find_app_pids(exe_path)
     if not pids:
         return True
-    for hwnd in browser_windows(pids, include_hidden=True):
+    targets = app_windows(pids, main_only=True)
+    targets += [h for h in hidden if h not in targets and user32.IsWindow(h)
+                and window_pid(h) in pids]
+    for hwnd in targets:
         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
-        pids = find_browser_pids(exe_path)
+        pids = find_app_pids(exe_path)
         if not pids:
             return True
         time.sleep(0.15)
-    # A "close tabs?" prompt or a hung process: force it.
-    for pid in find_browser_pids(exe_path):
+    # A "close tabs?"/"save?" prompt, a hung process, or a tray app: force it.
+    for pid in find_app_pids(exe_path):
         _terminate(pid)
-    return not find_browser_pids(exe_path)
+    return not find_app_pids(exe_path)
 
 
-def launch_browser(exe_path: str) -> subprocess.Popen[bytes]:
+def launch_app(exe_path: str, launch: str = "") -> None:
+    """Start the app: through its shortcut (*launch*, keeps its arguments and
+    working folder) when there is one, otherwise the .exe directly."""
+    target = launch or exe_path
+    if target.lower().endswith(".lnk"):
+        os.startfile(target)  # type: ignore[attr-defined]
+        return
+    _spawn(target)
+
+
+def _spawn(exe_path: str) -> subprocess.Popen[bytes]:
     return subprocess.Popen(
         [exe_path],
         cwd=os.path.dirname(exe_path) or None,
@@ -295,6 +409,45 @@ class IdleTimer:
 
     def reset(self) -> None:
         self._fired = False
+
+
+# --- Windows session lock (Win+L) -----------------------------------------------
+
+_wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+_wtsapi32.WTSQuerySessionInformationW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+    ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+_wtsapi32.WTSQuerySessionInformationW.restype = wintypes.BOOL
+_wtsapi32.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+_wtsapi32.WTSFreeMemory.restype = None
+_WTS_CURRENT_SERVER = None
+_WTS_CURRENT_SESSION = 0xFFFFFFFF
+_WTS_SESSION_INFO_EX = 25
+_WTS_SESSIONSTATE_LOCK = 0
+
+
+def session_locked() -> bool | None:
+    """True while Windows is locked (Win+L, lock screen), False when not,
+    None if it cannot be told.
+
+    Asks for the session's lock flag instead of looking at the input desktop,
+    so a UAC prompt (which also switches desktops) does not count as locked."""
+    buf, size = ctypes.c_void_p(), wintypes.DWORD()
+    if not _wtsapi32.WTSQuerySessionInformationW(
+            _WTS_CURRENT_SERVER, _WTS_CURRENT_SESSION, _WTS_SESSION_INFO_EX,
+            ctypes.byref(buf), ctypes.byref(size)):
+        return None
+    try:
+        if size.value < 20:
+            return None
+        # WTSINFOEXW: DWORD Level, then (8-byte aligned, as the union holds
+        # LARGE_INTEGERs) WTSINFOEX_LEVEL1_W {SessionId, SessionState, SessionFlags, ...}
+        level, _pad, _sid, _state, flags = (ctypes.c_long * 5).from_address(buf.value)
+        if level != 1 or flags not in (0, 1):
+            return None
+        return flags == _WTS_SESSIONSTATE_LOCK
+    finally:
+        _wtsapi32.WTSFreeMemory(buf)
 
 
 # --- Monitors ----------------------------------------------------------------
@@ -409,91 +562,222 @@ EVENT_THREAD_ERROR = "thread_error"
 
 
 def hide_window_async(hwnd: int) -> None:
-    # Async so a hung browser cannot block the hook thread.
+    # Async so a hung app cannot block the hook thread.
     user32.ShowWindowAsync(hwnd, SW_HIDE)
 
 
-class BrowserMatcher:
-    """True for top-level Mullvad windows.
+def app_key(exe_path: str) -> str:
+    """Stable identity of a protected app: its normalized program path."""
+    return os.path.normcase(os.path.realpath(exe_path))
 
-    Not cached: it only runs for MozillaWindowClass windows on minimize events,
-    and a PID cache would give wrong answers after PID reuse (e.g. Firefox).
+
+class AppRegistry:
+    """Which programs are protected and which of them are locked.
+
+    Shared between the UI thread (which changes it) and the hook thread
+    (which asks it about every window that appears). Nothing is cached per
+    PID, because Windows reuses PIDs; the cheap file-name check comes first so
+    unrelated programs cost one image-path query per event.
     """
 
-    def __init__(self, exe_path: str) -> None:
-        self._target = os.path.normcase(os.path.realpath(exe_path))
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._targets: dict[str, str] = {}  # key -> normalized real path
+        self._by_name: dict[str, list[str]] = {}  # lower-case file name -> keys
+        self._locked: set[str] = set()
 
-    def __call__(self, hwnd: int) -> bool:
-        if window_class(hwnd) != BROWSER_WINDOW_CLASS or user32.GetWindow(hwnd, GW_OWNER):
-            return False
-        image = process_image_path(window_pid(hwnd))
-        return bool(image and _same_file(image, self._target))
+    def set_apps(self, exe_paths: list[str], *, new_unlocked: bool = False) -> list[str]:
+        """Protect exactly these programs. New ones start locked (or unlocked
+        with *new_unlocked*); ones that stay keep their state. Returns their
+        keys, in order."""
+        keys = [app_key(p) for p in exe_paths]
+        with self._lock:
+            known = set(self._targets)
+            self._targets = {k: k for k in keys}
+            self._by_name = {}
+            for k in keys:
+                self._by_name.setdefault(os.path.basename(k), []).append(k)
+            self._locked = {k for k in keys
+                            if k in self._locked or (k not in known and not new_unlocked)}
+        return keys
+
+    def keys(self) -> list[str]:
+        with self._lock:
+            return list(self._targets)
+
+    def set_locked(self, key: str, locked: bool) -> None:
+        with self._lock:
+            if key not in self._targets:
+                return
+            if locked:
+                self._locked.add(key)
+            else:
+                self._locked.discard(key)
+
+    def is_locked(self, key: str) -> bool:
+        with self._lock:
+            return key in self._locked
+
+    def _match(self, image: str | None) -> str | None:
+        if not image:
+            return None
+        with self._lock:
+            candidates = list(self._by_name.get(os.path.basename(os.path.normcase(image)), ()))
+        for key in candidates:
+            if _same_app(image, key):
+                return key
+        return None
+
+    def app_of_pid(self, pid: int) -> str | None:
+        if not pid:
+            return None
+        with self._lock:
+            if not self._targets:
+                return None
+        return self._match(process_image_path(pid))
+
+    def app_of_window(self, hwnd: int) -> str | None:
+        return self.app_of_pid(window_pid(hwnd))
+
+    def running(self) -> dict[str, set[int]]:
+        """PIDs of every protected app that is running (one process snapshot)."""
+        with self._lock:
+            names = set(self._by_name)
+        found: dict[str, set[int]] = {}
+        if not names:
+            return found
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if os.path.normcase(entry.szExeFile) in names:
+                    key = self._match(process_image_path(entry.th32ProcessID))
+                    if key is not None:
+                        found.setdefault(key, set()).add(entry.th32ProcessID)
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+        return found
+
+
+GA_PARENT = 1
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetDesktopWindow.argtypes = []
+user32.GetDesktopWindow.restype = wintypes.HWND
+EVENT_OBJECT_SHOW = 0x8002
+
+EVENT_APP_REVEALED = "app_revealed"  # payload (key, hwnd): a locked app showed a window
+
+
+def is_top_level(hwnd: int) -> bool:
+    return user32.GetAncestor(hwnd, GA_PARENT) == user32.GetDesktopWindow()
+
+
+class ShowGuard:
+    """Hides a locked app's windows the moment they appear, however the app
+    was started (its own shortcut, a link from another program, Explorer...),
+    and asks the UI for the PIN. Runs on the hook thread."""
+
+    def __init__(self, registry: AppRegistry, hide: Callable[[int], None],
+                 post: Callable[[tuple[str, object]], None]) -> None:
+        self._registry = registry
+        self._hide = hide
+        self._post = post
+
+    def on_show(self, hwnd: int) -> None:
+        if not is_top_level(hwnd):
+            return
+        key = self._registry.app_of_window(hwnd)
+        if key is None or not self._registry.is_locked(key):
+            return
+        if (not user32.IsWindowVisible(hwnd) or not _has_area(hwnd)
+                or window_class(hwnd) in _IGNORED_CLASSES):
+            return  # zero-size helper windows and popups are not app content
+        self._hide(hwnd)
+        self._post((EVENT_APP_REVEALED, (key, hwnd)))
 
 
 class MinimizeGuard:
-    """Decides what happens when a Mullvad window is minimized or restored.
+    """Decides what happens when an unlocked app's window is minimized or restored.
 
     Runs on the hook thread so the window is hidden before the UI thread even
-    hears about it. A minimized Mullvad window becomes "locked": in "close"
+    hears about it. A minimized app window becomes "locked": in "close"
     mode it stays minimized with its taskbar button; in "cover" mode it is
     hidden at once. In both modes, if a locked window is restored (by the
-    user, by Mullvad itself, or by another program) it is hidden again and
-    EVENT_RESTORE_ATTEMPT asks the UI for the PIN.
+    user, by the app itself, or by another program) it is hidden again and
+    EVENT_RESTORE_ATTEMPT asks the UI for the PIN. Payloads are (key, hwnd).
     """
 
-    def __init__(self, is_browser: Callable[[int], bool], hide: Callable[[int], None],
-                 post: Callable[[tuple[str, object]], None], mode: str) -> None:
-        self._is_browser = is_browser
+    def __init__(self, registry: AppRegistry, mode_of: Callable[[str], str],
+                 hide: Callable[[int], None],
+                 post: Callable[[tuple[str, object]], None]) -> None:
+        self._registry = registry
+        self._mode_of = mode_of
         self._hide = hide
         self._post = post
         self._lock = threading.Lock()
-        self._pending: set[int] = set()
-        self.mode = mode
+        self._pending: dict[int, str] = {}
         self.enabled = True
 
     def on_minimize_start(self, hwnd: int) -> None:
-        if not self.enabled or not self._is_browser(hwnd):
+        if not self.enabled or not is_main_window(hwnd):
             return
+        key = self._registry.app_of_window(hwnd)
+        if key is None or self._registry.is_locked(key):
+            return  # a locked app's windows are already hidden
         with self._lock:
-            self._pending.add(hwnd)
-        if self.mode == "cover":
+            self._pending[hwnd] = key
+        if self._mode_of(key) == "cover":
             self._hide(hwnd)
-            self._post((EVENT_HIDDEN_ON_MINIMIZE, hwnd))
+            self._post((EVENT_HIDDEN_ON_MINIMIZE, (key, hwnd)))
 
     def on_minimize_end(self, hwnd: int) -> None:
         with self._lock:
-            if hwnd not in self._pending:
-                return
-            self._pending.discard(hwnd)
+            key = self._pending.pop(hwnd, None)
+        if key is None:
+            return
         self._hide(hwnd)
-        self._post((EVENT_RESTORE_ATTEMPT, hwnd))
+        self._post((EVENT_RESTORE_ATTEMPT, (key, hwnd)))
 
     def release(self, hwnds: list[int]) -> None:
         """Unlock these windows (call right before showing them after a PIN)."""
         with self._lock:
-            self._pending.difference_update(hwnds)
+            for h in hwnds:
+                self._pending.pop(h, None)
 
-    def pending(self) -> set[int]:
+    def forget_app(self, key: str) -> None:
         with self._lock:
-            return set(self._pending)
+            self._pending = {h: k for h, k in self._pending.items() if k != key}
+
+    def pending(self) -> dict[int, str]:
+        with self._lock:
+            return dict(self._pending)
 
 
 class EventThread(threading.Thread):
     """Owns a Win32 message loop on its own thread.
 
-    Reports hotkey presses, hosts the minimize/restore WinEvent hook (whose
-    out-of-context callbacks are delivered on this thread while it pumps
-    messages) and waits on the "launcher started again" event.
+    Reports hotkey presses, hosts the WinEvent hooks for minimize/restore and
+    for windows appearing (out-of-context callbacks are delivered on this
+    thread while it pumps messages) and waits on the "PinLock started again"
+    event.
     """
 
     def __init__(self, events: "queue.Queue[tuple[str, object]]",
                  hotkey: tuple[int, int] | None,
                  minimize_guard: MinimizeGuard | None = None,
-                 activate_event: int | None = None) -> None:
+                 activate_event: int | None = None,
+                 show_guard: ShowGuard | None = None) -> None:
         super().__init__(name="win32-events", daemon=True)
         self._events = events
         self._hotkey = hotkey
         self._guard = minimize_guard
+        self._show = show_guard
         self._activate = activate_event
         self._ready = threading.Event()
         self._thread_id = 0
@@ -507,10 +791,15 @@ class EventThread(threading.Thread):
 
     def _on_winevent(self, _hook: int, event: int, hwnd: int, id_object: int,
                      id_child: int, _thread: int, _time: int) -> None:
-        if self._guard is None or not hwnd or id_object != OBJID_WINDOW or id_child != CHILDID_SELF:
+        if not hwnd or id_object != OBJID_WINDOW or id_child != CHILDID_SELF:
             return
         try:
-            if event == EVENT_SYSTEM_MINIMIZESTART:
+            if event == EVENT_OBJECT_SHOW:
+                if self._show is not None:
+                    self._show.on_show(hwnd)
+            elif self._guard is None:
+                return
+            elif event == EVENT_SYSTEM_MINIMIZESTART:
                 self._guard.on_minimize_start(hwnd)
             elif event == EVENT_SYSTEM_MINIMIZEEND:
                 self._guard.on_minimize_end(hwnd)
@@ -522,22 +811,28 @@ class EventThread(threading.Thread):
         msg = wintypes.MSG()
         # Make sure this thread has a message queue before anyone posts to it.
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
-        hook = None
+        hooks: list[int] = []
         try:
             self._register_hotkey()
+            ranges = []
             if self._guard is not None:
-                hook = user32.SetWinEventHook(
-                    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, self._proc,
-                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
-                if not hook:
-                    self._events.put((EVENT_THREAD_ERROR, "SetWinEventHook failed"))
+                ranges.append((EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND))
+            if self._show is not None:
+                ranges.append((EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW))
+            for first, last in ranges:
+                hook = user32.SetWinEventHook(first, last, None, self._proc, 0, 0,
+                                              WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+                if hook:
+                    hooks.append(hook)
+                else:
+                    self._events.put((EVENT_THREAD_ERROR, f"SetWinEventHook {first:#x} failed"))
             self._ready.set()
             self._loop(msg)
         except Exception as exc:
             self._events.put((EVENT_THREAD_ERROR, repr(exc)))
         finally:
             self._ready.set()
-            if hook:
+            for hook in hooks:
                 user32.UnhookWinEvent(hook)
             if self._registered:
                 user32.UnregisterHotKey(None, HOTKEY_ID)

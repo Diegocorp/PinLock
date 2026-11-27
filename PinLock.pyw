@@ -4,7 +4,7 @@ import sys
 import traceback
 
 try:
-    from mullvad_locker.main import main
+    from pinlock.main import main
 except BaseException:
     if sys.argv[1:2] == ["--self-test"]:
         # A broken build: report it instead of the bootloader's error box.

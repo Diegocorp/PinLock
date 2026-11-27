@@ -4,7 +4,7 @@ from unittest import mock
 
 import pytest
 
-from mullvad_locker import watcher
+from pinlock import watcher
 
 
 @pytest.mark.parametrize("now,last,expected", [
@@ -58,3 +58,40 @@ def test_idle_timer_reset() -> None:
     assert timer.check()
     timer.reset()
     assert timer.check()
+
+
+def _fake_wts(monkeypatch, values, ok=True):
+    import ctypes
+    from pinlock import watcher
+    buf = (ctypes.c_long * 8)(*values)
+    freed = []
+
+    def query(server, session, info, ppbuf, psize):
+        if not ok:
+            return False
+        ppbuf._obj.value = ctypes.addressof(buf)
+        psize._obj.value = ctypes.sizeof(buf)
+        return True
+
+    monkeypatch.setattr(watcher._wtsapi32, "WTSQuerySessionInformationW", query)
+    monkeypatch.setattr(watcher._wtsapi32, "WTSFreeMemory", lambda p: freed.append(p))
+    return freed
+
+
+def test_session_locked_reads_the_lock_flag(monkeypatch):
+    from pinlock import watcher
+    # Level=1, padding, SessionId, SessionState=WTSActive(0), SessionFlags
+    freed = _fake_wts(monkeypatch, [1, 0, 3, 0, 0])
+    assert watcher.session_locked() is True  # WTS_SESSIONSTATE_LOCK
+    _fake_wts(monkeypatch, [1, 0, 3, 0, 1])
+    assert watcher.session_locked() is False  # WTS_SESSIONSTATE_UNLOCK
+    _fake_wts(monkeypatch, [1, 0, 3, 0, -1])
+    assert watcher.session_locked() is None  # unknown
+    _fake_wts(monkeypatch, [1, 0, 3, 0, 0], ok=False)
+    assert watcher.session_locked() is None
+    assert freed  # the buffer is always given back
+
+
+def test_session_locked_on_this_machine_is_a_bool():
+    from pinlock import watcher
+    assert watcher.session_locked() in (True, False, None)
