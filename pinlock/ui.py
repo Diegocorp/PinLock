@@ -368,7 +368,7 @@ ACTION_LABELS = {"close": "Close it", "cover": "Cover the screen"}
 
 
 def _same_program(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    return cfgmod.same_program(a, b)
 
 
 class SetupDialog(tk.Toplevel):

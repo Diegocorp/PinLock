@@ -345,3 +345,29 @@ def test_old_v2_files_default_to_locking_with_windows(tmp_path: Path, pin_record
     path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(cfgmod.ConfigError):
         cfgmod.load(path)
+
+
+# --- added in the final review -------------------------------------------
+
+def test_migration_survives_a_failed_save(tmp_path: Path, pin_record: dict,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the new file cannot be written, the old PIN and lockout still apply
+    (never a fresh setup), and the conversion is simply retried next start."""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    until = 2_000_000_000.0
+    _write_v1(tmp_path, pin_record, lockout_until=until, failed_attempts=4)
+    monkeypatch.setattr(cfgmod, "save", lambda *a, **k: (_ for _ in ()).throw(
+        PermissionError("locked by antivirus")))
+    cfg = cfgmod.load()
+    assert cfg is not None and cfg.migrated_from
+    assert cfg.pin == pin_record and crypto.verify_pin("1234", cfg.pin)
+    assert cfg.failed_attempts == 4 and cfg.lockout_until == until
+    assert not cfgmod.config_path().exists()
+    again = cfgmod.load()  # next start converts again
+    assert again == cfg and again.migrated_from
+
+
+def test_same_program_across_update_folders() -> None:
+    assert cfgmod.same_program(r"C:\u\D\app-1.0.9\D.exe", r"c:\U\d\APP-1.0.10\d.EXE")
+    assert not cfgmod.same_program(r"C:\u\D\app-1.0.9\D.exe", r"C:\u\Other\app-1.0.9\D.exe")
+    assert not cfgmod.same_program(r"C:\a\x.exe", r"C:\b\x.exe")

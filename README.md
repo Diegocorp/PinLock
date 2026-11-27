@@ -1,172 +1,174 @@
-# Mullvad Locker
+# PinLock
 
-A small Windows launcher that asks for a PIN before opening
-[Mullvad Browser](https://mullvad.net/browser), and locks it again when you
-step away.
+PinLock puts the Windows apps you choose behind a PIN. It sits in the tray,
+and whenever a protected app opens — from its shortcut, a link, Explorer or
+anywhere else — PinLock hides it and asks for the PIN first. It locks
+everything again when you press a hotkey, step away, or lock Windows.
 
 It runs entirely on your computer: no network access, no telemetry, no
 accounts. Your PIN is never stored, only a slow salted hash of it.
 
-> **Read [Limitations](#limitations) before relying on it.** Mullvad Locker
-> is a deterrent against casual snooping by someone using your Windows
-> session. It is not encryption and it does not stop a determined person.
+> **Read [Limitations](#limitations) before relying on it.** PinLock is a
+> deterrent against casual snooping by someone using your Windows session.
+> It is not encryption, and it does not stop a determined person.
 
-## What it does
+## Install
 
-- **PIN before launch.** Starting Mullvad Locker asks for your PIN, then opens
-  Mullvad Browser.
-- **Locks again** when:
-  - you are idle (no keyboard or mouse input) for a set time (default 5 minutes);
-  - you press the lock hotkey (default **Ctrl+Alt+L**);
-  - you click **Lock now** in the tray menu;
-  - you minimize a Mullvad window (see [Minimizing](#minimizing)).
-- **Two lock actions** (chosen at setup, changeable in Settings):
-  - **Close** (default): Mullvad Browser is closed. The session ends and open
-    tabs are gone, and Mullvad Locker exits too; start it again to reopen
-    Mullvad. This is the safer choice. (If Mullvad cannot be closed, the
-    screen is covered instead, as in cover mode.)
-  - **Cover**: Mullvad's windows are hidden and every monitor is covered with
-    a black screen and a PIN box.
-    **Warning:** cover only hides the screen. Mullvad keeps running
-    underneath, so your open tabs, logged-in sites and page contents stay in
-    memory, and anyone who can get around the cover (see Limitations) sees
-    them as you left them.
-- **Wrong-PIN delays.** You get 3 tries without waiting. The 3rd wrong PIN
-  starts a 30 s wait, the 4th 2 minutes, and every later one 10 minutes. The counter
-  is saved, so restarting the launcher does not reset it.
-- **Tray icon** (a blue padlock) with **Show Mullvad…**, **Lock now**,
-  **Settings…** and **Quit Mullvad Locker…**. Settings and Quit need the PIN.
+1. Run **`PinLock-Setup-<version>.exe`** (see [Building](#building) to make it).
+   It installs for your Windows user only, with no administrator prompt, into
+   `%LOCALAPPDATA%\Programs\PinLock`, and adds PinLock to the Start menu.
+2. On a fresh install, keep **"Start PinLock when I sign in to Windows"**
+   ticked: PinLock only protects your apps while it is running. (An upgrade
+   keeps your current choice; you can change it any time in Settings.)
+3. On the first start, choose your PIN and the apps to protect.
 
-## Setup
+To uninstall, use **Settings → Apps** (or Control Panel). If PinLock is
+running, quit it first from its tray icon. At the end you are asked whether to
+delete your settings too (protected apps and PIN, and an old
+`%APPDATA%\MullvadLocker` folder if there is one); the default keeps them for
+a later reinstall.
 
-### Option A: the .exe
+You can also run it without installing: `dist\PinLock.exe` from a build, or
+from source (see [Development](#development)).
 
-1. Build it (see [Building](#building)), or use a `MullvadLocker.exe`
-   you built earlier.
-2. Put `MullvadLocker.exe` somewhere permanent, e.g.
-   `%LOCALAPPDATA%\Programs\MullvadLocker\`.
-3. Run it. The first run opens the setup window.
+## First setup
 
-### Option B: from source
+- **PIN:** a numeric PIN (4–8 digits) or a password (8–256 characters, no
+  spaces at the start or end). A password, or a long PIN you don't use
+  anywhere else, is much safer (see Limitations).
+- **Apps to protect:** click **Add…** and pick an app:
+  - **Start menu** — your installed apps;
+  - **Running apps** — whatever has a window open right now (best for apps
+    that start through a launcher or updater);
+  - **Browse for a file…** — an `.exe`, or a shortcut (`.lnk`), whose options
+    are then used to start the app.
 
-Requires Python 3.11 or newer.
+  For each app choose what happens when it locks: **Close it** (safer; ends
+  its session, unsaved work in it can be lost) or **Cover the screen** (it
+  keeps running behind a black screen — see the warning below). PinLock warns
+  about apps it may not be able to protect: Microsoft Store apps, apps running
+  as administrator, updater stubs, Windows tools and console programs.
+  Windows' own components (Explorer, Settings, …) cannot be added.
+- **Lock after idle:** minutes without keyboard or mouse input before
+  everything locks (default 5; 0 = never).
+- **Lock hotkey:** default **Ctrl+Alt+L**; it must include Ctrl, Alt or Win.
+- **Also lock when Windows locks (Win+L):** on by default.
+- **Start PinLock when I sign in to Windows.**
 
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\pythonw.exe MullvadLocker.pyw
-```
+Settings are saved in `%APPDATA%\PinLock\config.json`.
 
-### First-run setup
+## Everyday use
 
-- **PIN**: a numeric PIN (4–8 digits) or a password (8–256 characters, no
-  spaces at the start or end).
-- **Mullvad Browser**: path to `mullvadbrowser.exe`. It is found
-  automatically in the usual install locations; use **Browse…** otherwise.
-- **Lock after idle**: minutes without input before locking (0 = never).
-- **Lock hotkey**: e.g. `Ctrl+Alt+L`. It must include Ctrl, Alt or Win.
-- **When locked**: close Mullvad or cover the screen (see above).
+- **Opening a protected app:** open it however you like. Its window is hidden
+  as soon as it appears and PinLock asks for the PIN; the right PIN shows it.
+  The app then stays unlocked until the next lock, or until it no longer has
+  an open window: closing it (even if it keeps running in the tray, like
+  Discord or Telegram) or minimizing its last window locks it again after a
+  second or two, so the next window it shows asks for the PIN.
+- **Several apps at once:** if more apps open while locked, the same prompt
+  lists them all, and one PIN unlocks them all.
+- **Locking everything:** press the hotkey, click **Lock now** in the tray,
+  leave the computer idle, or lock Windows. Then:
+  - apps set to **Close it** are closed (asked politely, then forced after
+    3 seconds);
+  - apps set to **Cover the screen** that were open are hidden, and every
+    monitor is covered with a black screen that asks for the PIN. Its button
+    closes those apps instead.
+- **Wrong PIN or Cancel:** for a *close* app whose windows are waiting
+  behind the prompt you get **one try** — a wrong PIN or Cancel closes it. For
+  a *cover* app the windows simply stay hidden and you can try again.
+- **Wrong-PIN delays:** you get 3 tries without waiting. The 3rd wrong PIN
+  starts a 30 s wait, the 4th 2 minutes, and every later one 10 minutes. The
+  counter is saved, so restarting PinLock does not reset it.
+- **Minimizing** a window locks it:
+  - *close* apps: the window stays on the taskbar; restoring it hides it and
+    asks for the PIN (one try: a wrong PIN or Cancel closes the app);
+  - *cover* apps: the window is hidden completely; bring it back with
+    **Unlock…** in the tray.
 
-Settings are saved in `%APPDATA%\MullvadLocker\config.json`.
+  Other windows of the app that are still open stay usable. Once no open
+  window is left, the whole app locks (see above).
+- **Tray menu** (padlock icon in the notification area):
+  - **Unlock…** (also a left-click) — asks for the PIN for anything hidden;
+  - **Open ▸** — starts one of your apps; PinLock asks for the PIN first,
+    so it opens already unlocked;
+  - **Lock now**;
+  - **Settings…** — needs the PIN; changes apply immediately;
+  - **Quit PinLock…** — needs the PIN; gives back every hidden window. Your
+    apps are not protected until PinLock runs again.
 
-### Make it the way you open Mullvad
+  While a *close* app has windows locked, the PIN for Settings and Quit also
+  gets one try — a wrong PIN, or **Close apps** (Cancel), closes those apps —
+  so the tray cannot be used to keep guessing. While the cover screen or an
+  unlock prompt is showing, answer it first: Open, Settings and Quit only
+  bring it forward.
+- **On the cover screen** the one-try rule does not apply (it is a full
+  lock, not a single app); only the wrong-PIN delays do. A correct PIN there
+  also unlocks any apps that opened meanwhile.
+- **Starting PinLock again** while it runs does not start a second copy; it
+  brings up the PIN prompt for anything hidden.
 
-The locker only helps if Mullvad is opened through it:
-
-1. Create a shortcut to `MullvadLocker.exe` and pin it to the Start menu or
-   taskbar.
-2. **Unpin and delete the original Mullvad Browser shortcuts** (desktop, Start
-   menu, taskbar), so the browser is not opened directly by habit.
-3. Do not set Mullvad Browser as your default browser. Links opened from
-   other apps start Mullvad directly, without the PIN.
-
-## Usage
-
-- **Open Mullvad:** start Mullvad Locker and enter your PIN.
-- **Lock:** press the hotkey, click **Lock now** in the tray, or just walk
-  away until the idle timer runs out.
-- **Unlock (cover mode):** type the PIN on the cover screen. The **Close
-  Mullvad** button there ends the session instead.
-- **Quit the locker:** close Mullvad Browser, and the launcher exits by itself
-  a few seconds later. Or use **Quit Mullvad Locker…** in the tray (PIN
-  needed), which leaves Mullvad open and unprotected.
-- **Starting Mullvad Locker again** while it is running does not start a second
-  copy. It brings up the PIN prompt for any hidden Mullvad windows.
-- **If Mullvad is already running** when you start the locker, the locker
-  locks it first (closes it in close mode, hides it in cover mode) and then
-  asks for the PIN. In cover mode, **cancelling that PIN prompt closes
-  Mullvad**. (Not on the very first run: right after setup, a running Mullvad
-  is left as it is.)
-
-### Minimizing
-
-- **Close mode:** a minimized Mullvad window stays on the taskbar but is
-  locked. Restoring it hides it and asks for the PIN. The right PIN shows it
-  again with your tabs; **a wrong PIN or Cancel closes Mullvad.** The same
-  one-try rule applies to Settings and Quit in the tray while a window is
-  locked this way.
-- **Cover mode:** a minimized Mullvad window is hidden completely (no taskbar
-  button). Bring it back with **Show Mullvad…** in the tray, or by starting
-  Mullvad Locker again, and enter your PIN. A wrong PIN here does not close
-  Mullvad; the normal delays apply.
-- In close mode each minimized window is locked separately: unlocking one
-  does not unlock the others that are still minimized. In cover mode one PIN
-  shows all hidden windows.
-
-### Settings
-
-Tray → **Settings…** → PIN. Leave the PIN fields empty to keep your current
-PIN; switching between numeric PIN and password needs a new PIN. Changes take
-effect immediately, except a new Mullvad Browser path, which is used the next
-time the locker starts.
+> **Cover mode leaves the app running.** Its memory, network connections and
+> logged-in sessions stay live behind the cover, and anyone who gets around
+> the cover (see Limitations) sees them as you left them. *Close it* is the
+> safer choice.
 
 ## Limitations
 
 Please be realistic about what this protects against.
 
 - **It is a deterrent, not security.** Anyone using your Windows account can:
-  - open `mullvadbrowser.exe` directly from its folder (or via any shortcut
-    or file association you did not remove), with no PIN at all;
-  - end Mullvad Locker in Task Manager. Mullvad then stays open and
-    unlocked. Windows the locker had hidden (all locked windows in cover
-    mode; in close mode, a window waiting for its PIN after a restore) stay
-    hidden. Starting the locker again asks for the PIN to show them in cover
-    mode, and closes Mullvad in close mode; restarting Mullvad also ends
-    them.
-  - edit or delete `config.json`, which resets the wrong-PIN counter or
-    the whole setup (and thereby the PIN). The PIN itself cannot be read
-    back from the file.
+  - quit or kill PinLock in Task Manager; nothing is protected while it is not
+    running (windows it had hidden stay hidden until PinLock runs again or the
+    app is restarted);
+  - disable its start at sign-in (Task Manager → Startup apps);
+  - edit or delete `config.json`, which resets the wrong-PIN counter or the
+    whole setup and thereby the PIN (or brings back the old Mullvad Locker
+    settings, if that folder still exists);
+  - run a copy of a protected program from another folder: only the chosen
+    program file is locked;
+  - open the apps' own files (browser profile, downloads, chat history)
+    directly: PinLock only hides windows.
+- **A short numeric PIN can be guessed offline.** The file stores only a slow
+  hash of the PIN, but anyone who can read `config.json` can try all 10,000
+  four-digit PINs on their own computer, where the wrong-PIN delays do not
+  apply, in well under an hour. Use a password or a long PIN, and never reuse
+  your phone or bank PIN.
 - **Not protected against an administrator or physical access to the disk.**
-  An admin account, another OS booted from USB, or anyone with your disk can
-  read Mullvad's profile folder directly and bypass the locker completely.
-  Mullvad Browser does not keep history by default, but anything you save
-  (bookmarks, downloads, saved files) is on disk unencrypted unless you use
-  BitLocker or similar.
-- **Cover mode leaves Mullvad running.** Its memory, network connections and
-  logged-in sessions are live underneath the cover. Close mode is the safer
-  setting.
-- **Restoring a minimized window can flash.** Windows does not let one program
-  stop another program's window from restoring, so in close mode the page
-  can be visible for a split second before it is hidden again.
-- **Taskbar previews.** In close mode, hovering over a locked, minimized
-  Mullvad window's taskbar button can show a thumbnail of the page.
-- **Win+D ("show desktop") is not a minimize** and does not lock.
+  An administrator account, another OS booted from USB, or anyone with your
+  disk can read the apps' data directly and bypass PinLock completely.
+- **Apps running as administrator** cannot be hidden or closed by PinLock
+  (Windows does not allow it). When such an app is locked, PinLock covers the
+  screen after a second or two and tells you; minimizing or restoring its
+  windows is not protected. Don't run protected apps as administrator, or run
+  PinLock as administrator too.
+- **Microsoft Store apps and console programs** usually cannot be protected:
+  their windows belong to shared Windows processes (or to the terminal).
+- **A brief flash is possible.** Windows does not let one program stop
+  another from showing a window, so a locked app's window can be visible for
+  a moment before PinLock hides it — usually tens of milliseconds,
+  occasionally up to half a second for windows that appear in unusual ways.
+  In close mode, restoring a locked minimized window can likewise flash, and
+  hovering over its taskbar button can show a thumbnail of it.
+- **Notifications and tray menus.** A locked app that is still running (cover
+  mode, or waiting at the prompt) can still show Windows notifications —
+  including message previews — and its tray-icon menu.
+- **Splash screens** that an app hides on its own may reappear briefly after
+  you unlock it.
+- **Win+D ("show desktop") is not a minimize** and does not lock anything.
 - **The PIN prompt may need a click.** Windows sometimes refuses to give
   keyboard focus to a background program; if typing does nothing, click the
   prompt first.
-- **The hotkey can be taken.** If another program already uses it, you get a
-  warning and should choose another one in Settings; idle locking still works.
-- **Links from other apps** open Mullvad directly if it is your default
-  browser. If a hidden (cover mode) Mullvad window comes back to show a
-  link, the locker hides it again and asks for the PIN.
+- **The hotkey can be taken.** If another program already uses it you get a
+  warning; choose another one in Settings. Idle locking still works.
+- **Full-screen games** can sit above the cover screen.
 
 ### Better protection
 
-For real separation, combine this with Windows features:
+For real separation, combine PinLock with Windows features:
 
-- Use a **separate Windows account** (with a password) for private browsing,
-  and lock Windows with **Win+L** whenever you leave the computer. Other
-  people then cannot reach your session at all.
+- Use a **separate Windows account** (with a password) for private apps, and
+  lock Windows with **Win+L** whenever you leave the computer.
 - Turn on **BitLocker** (or Device Encryption) so the disk cannot be read
   without your sign-in.
 - Set Windows to lock itself after a few minutes of inactivity
@@ -174,22 +176,27 @@ For real separation, combine this with Windows features:
 
 ## Files
 
-All in `%APPDATA%\MullvadLocker\`:
+All in `%APPDATA%\PinLock\`:
 
 | File | Contents |
 | --- | --- |
-| `config.json` | Settings, the PIN hash (Argon2id, 64 MiB, 3 passes, random 16-byte salt) and the wrong-PIN counter. |
-| `hidden_windows.json` | Windows the locker hid, so they can be recovered if it was killed. Deleted when they are shown again. |
+| `config.json` | Protected apps, settings, the PIN hash (Argon2id, 64 MiB, 3 passes, random 16-byte salt) and the wrong-PIN counter. |
+| `hidden_windows.json` | Windows PinLock hid, so they stay hidden (and can be given back) if PinLock was killed. Deleted when nothing is hidden. |
 | `error.log` | Unexpected errors, if any. Contains no PINs. |
 
-**Forgot your PIN?** Quit the locker (close Mullvad Browser), delete
-`config.json` and start the locker again to run setup. This is exactly the
+Start at sign-in is the value `PinLock` under
+`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+**Coming from Mullvad Locker?** Its settings, PIN and wrong-PIN counter are
+converted on PinLock's first start (Mullvad Browser becomes the first
+protected app). The old `%APPDATA%\MullvadLocker` folder is left as it was;
+you can delete it.
+
+**Forgot your PIN?** Quit PinLock if you can, or end it in Task Manager.
+Delete `%APPDATA%\PinLock\config.json` (and `%APPDATA%\MullvadLocker` if it
+exists), then start PinLock again to run the setup. This is exactly the
 bypass described in Limitations: the file is protected only by your Windows
 account.
-
-**Uninstall:** quit the locker, delete `MullvadLocker.exe` and the
-`%APPDATA%\MullvadLocker` folder, and recreate a normal Mullvad Browser
-shortcut if you want one.
 
 ## Building
 
@@ -198,32 +205,45 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 This creates `.venv` if needed, installs `requirements-dev.txt`, runs the
-tests, draws the icon, builds a single windowless `dist\MullvadLocker.exe`
-with PyInstaller and runs the exe's self-test (`MullvadLocker.exe
---self-test [report.txt]`, which checks the bundle without opening any window
-or touching Mullvad or your settings; on failure the error is written to
-`build\self-test.txt`). Add `-SkipTests` to skip the test run.
+tests, draws the icon, builds a single windowless `PinLock.exe` with
+PyInstaller and runs its self-test (`PinLock.exe --self-test [report.txt]`,
+which checks the bundle without opening any window or touching any app or
+setting). It then builds the installer `dist\PinLock-Setup-<version>.exe`
+with Inno Setup 6, installing Inno Setup for your user with winget if it is
+missing. Options: `-SkipTests`, `-SkipInstaller`.
 
-Some antivirus products are suspicious of unsigned PyInstaller one-file
-executables. If yours quarantines the exe, run from source instead or add an
-exception for your own build.
+The exe is built in `build\out` and copied to `dist\PinLock.exe`; if a
+PinLock is running from `dist`, that copy is left alone and the build still
+succeeds.
+
+Some antivirus products are suspicious of unsigned PyInstaller executables.
+If yours quarantines PinLock, run it from source or add an exception for your
+own build.
 
 ## Development
 
 ```powershell
+py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\pythonw.exe PinLock.pyw
 ```
 
-Code layout (`mullvad_locker/`):
+Requires Python 3.11 or newer on Windows 10/11. The tests mock every call
+that would hide, show or close real windows, and never touch the real
+start-at-sign-in registry entry.
+
+Code layout (`pinlock/`):
 
 | Module | Role |
 | --- | --- |
 | `crypto.py` | PIN hashing/verification (Argon2id, constant-time compare) and the wrong-PIN lockout. |
-| `config.py` | Settings file: load, validate, atomic save; hotkey parsing; finding Mullvad. |
-| `watcher.py` | Win32 via ctypes: processes, windows, idle time, monitors, hotkey and minimize hooks. |
-| `ui.py` | tkinter windows (PIN prompt, cover, setup/settings) and the tray icon. |
-| `main.py` | Startup, single instance, and the background app that ties it together. |
+| `config.py` | Settings file (load, validate, atomic save, Mullvad Locker migration), hotkey parsing, start at sign-in. |
+| `apps.py` | Finding apps: `.lnk` shortcuts, the Start menu, running programs, friendly names, warnings. |
+| `watcher.py` | Win32 via ctypes: processes, windows, idle time, Windows lock state, monitors, hotkey and window hooks. |
+| `ui.py` | tkinter windows (PIN prompt, cover screen, setup/settings, app picker) and the tray icon. |
+| `main.py` | Startup, single instance, and the always-on guard that ties it together. |
 
-Dependencies: `argon2-cffi` (PIN hashing), `pystray` and `Pillow` (tray icon).
-Everything else is the Python standard library.
+Dependencies: `argon2-cffi` (PIN hashing), `pystray` and `Pillow` (tray
+icon). Everything else is the Python standard library. The installer script
+is `installer/PinLock.iss`.

@@ -89,14 +89,16 @@ def test_quit_with_pin_restores_hidden_windows(live, win32):
     shown = win32.show_windows
     live.states[A].hidden = [7]
     live._on_tray(ui.TRAY_QUIT)
+    # A window hidden at the last moment, only reported in a queued event:
+    live.events.put((watcher.EVENT_APP_REVEALED, (A, 8)))
     live.task.panel.var.set("1234")
     live.task.panel.submit()
     live.quit.assert_called_once()
     assert live._quitting
-    # A window hidden at the last moment, only reported in a queued event:
-    live.events.put((watcher.EVENT_APP_REVEALED, (A, 8)))
-    live._restore_all()  # run() does this after the hooks have stopped
+    live.thread.stop.assert_called_once()  # hooks gone before the windows come back
     shown.assert_called_once_with([8, 7])
+    assert live.states[A].hidden == []
+    live.lock()  # nothing is guarded any more, even if a modal box delays the exit
     assert live.states[A].hidden == []
 
 

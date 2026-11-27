@@ -250,6 +250,10 @@ def owned_windows(owners: set[int], pids: set[int] | None = None) -> list[int]:
     return found
 
 
+def is_minimized(hwnd: int) -> bool:
+    return bool(user32.IsIconic(hwnd))
+
+
 def is_visible(hwnd: int) -> bool:
     return bool(user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))
 

@@ -115,20 +115,30 @@ def _persist(cfg: cfgmod.Config) -> None:
         try:
             cfgmod.save(cfg)
             return
+        except cfgmod.ConfigError:
+            log_error(traceback.format_exc())
+            return
         except OSError:
             if attempt < 2:
                 time.sleep(0.1)
 
 
 def _refresh_versioned_paths(cfg: cfgmod.Config) -> None:
-    """Follow apps that updated into a new app-<version> folder."""
+    """Follow apps that updated into a new app-<version> folder. If two
+    entries end up as the same program, the later one is dropped."""
     changed = False
+    kept: list[cfgmod.AppSpec] = []
     for app in cfg.apps:
         newer = cfgmod.resolve_exe(app.exe_path)
         if newer != app.exe_path:
             app.exe_path = newer
             changed = True
+        if any(cfgmod.same_program(app.exe_path, k.exe_path) for k in kept):
+            changed = True
+            continue
+        kept.append(app)
     if changed:
+        cfg.apps = kept
         _persist(cfg)
 
 
@@ -181,6 +191,8 @@ class AppState:
     hidden: list[int] = field(default_factory=list)  # windows we hid, top-most first
     running: bool = False
     grace_until: float = 0.0  # unlocked but not started yet: don't relock before this
+    shown_window: bool = False  # had an open window since it was unlocked
+    no_window_since: float | None = None  # unlocked, but no open main window since then
 
 
 NOTIFY_MAX = 255  # Windows limits a notification's text to 256 characters
@@ -210,6 +222,7 @@ class App:
     IDLE_MS = 1000
     SCAN_MS = 500  # fallback scan for windows the show hook missed
     START_GRACE_S = 30.0  # time an unlocked app gets to start before it relocks
+    RELOCK_AFTER_S = 1.5  # unlocked app with no open window (closed to tray, minimized): relock
 
     def __init__(self, root: tk.Tk, cfg: cfgmod.Config, guard: crypto.PinGuard,
                  activate_event: int | None = None, *, start_unlocked: bool = False) -> None:
@@ -240,6 +253,7 @@ class App:
         self._warned_elevated: set[str] = set()
         self._quitting = False
         self._windows_locked = False
+        self._shut_down = False
         self.announce = False
         self._recover = set(cfgmod.load_hidden_windows())  # from a killed earlier run
         self._sync_apps(unlocked_new=start_unlocked)
@@ -318,14 +332,7 @@ class App:
         try:
             self.root.mainloop()
         finally:
-            self.thread.stop()
-            if self._quitting:
-                try:
-                    self._restore_all()
-                except Exception:
-                    log_error(traceback.format_exc())
-            if self.tray is not None:
-                self.tray.stop()
+            self._shutdown()
             if self.overlay is not None:
                 self.overlay.destroy()
         return 0
@@ -352,6 +359,8 @@ class App:
     # Each poll re-arms itself in `finally`, so one exception cannot stop it.
 
     def _poll_events(self) -> None:
+        if self._quitting:
+            return
         try:
             while True:
                 try:
@@ -407,6 +416,8 @@ class App:
             log_error(f"event thread: {payload}")
 
     def _poll_idle(self) -> None:
+        if self._quitting:
+            return
         try:
             if self.idle.check():
                 self.lock()
@@ -429,6 +440,8 @@ class App:
         self._windows_locked = locked
 
     def _poll_scan(self) -> None:
+        if self._quitting:
+            return
         try:
             self._scan()
         except Exception:
@@ -437,9 +450,13 @@ class App:
             self.root.after(self.SCAN_MS, self._poll_scan)
 
     def _scan(self) -> None:
-        """Which apps run; hide any locked app's window the hook missed."""
+        """Which apps run; hide any locked app's window the hook missed;
+        relock unlocked apps that no longer have an open window."""
+        if self._quitting:
+            return
         running = self.registry.running()
         now = time.monotonic()
+        pending = self.minimize.pending()
         for key, st in self.states.items():
             pids = running.get(key, set())
             if not pids:
@@ -454,14 +471,41 @@ class App:
                     if hwnd in self._recover and not watcher.is_visible(hwnd):
                         self._remember_hidden(key, hwnd)
                         self._request(key)
-            if st.unlocked or key in self._closing:
+            if key in self._closing:
                 continue
-            shown = watcher.hide_windows(watcher.app_windows(pids))
+            if st.unlocked:
+                self._check_still_open(st, pids, pending, now)
+                continue
+            # (minimized windows waiting for the PIN stay on the taskbar)
+            shown = watcher.hide_windows([h for h in watcher.app_windows(pids)
+                                          if h not in pending])
             tracked = [h for h in shown if self._remember_hidden(key, h)]
             if tracked:
                 self._request(key)
             self._check_unhideable(st, pids, now)
         self._recover = set()
+
+    def _check_still_open(self, st: AppState, pids: set[int], pending: dict[int, str],
+                          now: float) -> None:
+        """An unlocked app that no longer has an open (not minimized) main
+        window - its window was closed to the tray, or minimized - is locked
+        again, so the next window it shows asks for the PIN. Minimized windows
+        keep their own minimize lock."""
+        open_windows = [h for h in watcher.app_windows(pids, main_only=True)
+                        if not watcher.is_minimized(h) and h not in pending]
+        if open_windows:
+            st.shown_window = True
+            st.no_window_since = None
+            return
+        if not st.shown_window:
+            return  # still starting up
+        if st.no_window_since is None:
+            st.no_window_since = now
+        elif now - st.no_window_since >= self.RELOCK_AFTER_S:
+            st.unlocked = False
+            st.shown_window = False
+            st.no_window_since = None
+            self.registry.set_locked(st.key, True)
 
     UNHIDEABLE_AFTER_S = 1.5
 
@@ -490,6 +534,8 @@ class App:
         """Closed or crashed: it is locked again the next time it opens."""
         st.running = False
         st.unlocked = False
+        st.shown_window = False
+        st.no_window_since = None
         self.registry.set_locked(st.key, True)
         self.minimize.forget_app(st.key)
         for hwnd in st.hidden:
@@ -604,6 +650,8 @@ class App:
         if st is None:
             return
         st.unlocked = True
+        st.shown_window = False
+        st.no_window_since = None
         st.grace_until = time.monotonic() + self.START_GRACE_S
         self.registry.set_locked(key, False)
         self.idle.reset()
@@ -648,6 +696,8 @@ class App:
     def lock(self) -> None:
         """Lock every app: close-mode apps are closed, cover-mode apps that
         were open are hidden behind the cover screen."""
+        if self._quitting:
+            return
         self._dismiss_dialogs()
         self.waiting, self.open_after = [], set()
         try:
@@ -659,6 +709,8 @@ class App:
         for key, st in self.states.items():
             was_unlocked = st.unlocked
             st.unlocked = False
+            st.shown_window = False
+            st.no_window_since = None
             self.registry.set_locked(key, True)
             pids = running.get(key, set())
             if not pids:
@@ -794,10 +846,27 @@ class App:
     def _quit_pin_done(self, ok: bool) -> None:
         self.task = None
         if ok and self.overlay is None:
-            # Windows are given back in run(), after the hooks have stopped,
-            # so nothing can be hidden after the last restore.
+            # Stop guarding right now - a message box that happens to be open
+            # can keep the main loop from returning for a while - and give
+            # every window back only after the hooks are gone.
             self._quitting = True
+            self._shutdown()
             self.quit()
+
+    def _shutdown(self) -> None:
+        """Stop the hooks, give back hidden windows (when quitting) and remove
+        the tray icon. Safe to call twice."""
+        if self._shut_down:
+            return
+        self._shut_down = True
+        self.thread.stop()
+        if self._quitting:
+            try:
+                self._restore_all()
+            except Exception:
+                log_error(traceback.format_exc())
+        if self.tray is not None:
+            self.tray.stop()
 
     def _restore_all(self) -> None:
         """Quit: show every window we hid, including ones only reported in

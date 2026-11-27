@@ -409,6 +409,18 @@ def newest_versioned(root: Path, name: str) -> str | None:
     return None
 
 
+def same_program(a: str, b: str) -> bool:
+    """Same program file, also across an app's app-<version> folders."""
+    na, nb = os.path.normcase(os.path.abspath(a)), os.path.normcase(os.path.abspath(b))
+    if na == nb:
+        return True
+    da, db = os.path.dirname(na), os.path.dirname(nb)
+    return (os.path.basename(na) == os.path.basename(nb)
+            and bool(VERSIONED_DIR.match(os.path.basename(da)))
+            and bool(VERSIONED_DIR.match(os.path.basename(db)))
+            and os.path.dirname(da) == os.path.dirname(db))
+
+
 def resolve_exe(path: str) -> str:
     """*path*, or, if it was in an app-<version> folder that an update has
     since removed, the same program in the newest folder."""

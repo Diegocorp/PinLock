@@ -390,3 +390,184 @@ def test_start_notification_fits_windows_limit():
     assert len(many) <= main.NOTIFY_MAX and "more" in many
     huge = main._announce_text(["n" * 80] * 32)
     assert len(huge) <= main.NOTIFY_MAX
+
+
+# --- added in the final review -------------------------------------------
+
+def test_hotkey_idle_and_tray_each_lock_every_app(app, win32, monkeypatch):
+    monkeypatch.setattr(app.root, "after", mock.Mock())  # don't re-arm the poll
+    monkeypatch.setattr(main.watcher, "session_locked", lambda: False)
+    monkeypatch.setattr(app.idle, "check", lambda: True)
+    triggers = [lambda: app._handle_event(watcher.EVENT_HOTKEY, None),
+                app._poll_idle,
+                lambda: app._handle_event(main.EVENT_TRAY, ui.TRAY_LOCK)]
+    for trigger in triggers:
+        app._unlock(A)
+        assert not app.registry.is_locked(A)
+        trigger()
+        assert app.registry.is_locked(A) and not app.states[A].unlocked
+
+
+def test_wrong_pin_delay_survives_cancel_and_a_new_prompt(app, win32):
+    """Cancelling and re-opening the prompt must not reset the lockout."""
+    reveal(app, A, 10)
+    for _ in range(3):
+        enter_pin(app.prompt, "0000")
+    assert app.cfg.failed_attempts == 3 and app.prompt.panel._locked
+    app.prompt._cancel()
+    reveal(app, A, 11)  # asks again with a fresh dialog
+    assert app.prompt.panel._locked
+    enter_pin(app.prompt)  # even the right PIN is refused while locked out
+    assert app.prompt is not None and not app.states[A].unlocked
+    assert app.states[A].hidden == [11, 10]
+    app.prompt.dismiss()
+
+
+def test_closing_a_one_try_prompt_window_closes_the_app(two, win32):
+    """The window's X (WM_DELETE_WINDOW) counts as a failed one-try unlock."""
+    reveal(two, B, 20)
+    dlg = two.prompt
+    assert dlg.panel._on_wrong is not None
+    assert dlg.panel.cancel_btn.cget("text") == "Close Closer"
+    dlg.tk.call(dlg.protocol("WM_DELETE_WINDOW"))
+    assert two.prompt is None and not dlg.winfo_exists()
+    two._close_async.assert_called_once_with(B)
+    assert not two.states[B].unlocked and two.registry.is_locked(B)
+
+
+def test_hidden_windows_are_recorded_until_unlock(app, win32):
+    """A killed PinLock must be able to find the windows it hid."""
+    reveal(app, A, 10)
+    reveal(app, A, 11)
+    assert cfgmod.load_hidden_windows() == [11, 10]
+    enter_pin(app.prompt)
+    assert cfgmod.load_hidden_windows() == []
+    assert not cfgmod.hidden_state_path().exists()
+
+
+def test_quit_restores_windows_only_after_the_hooks_stop(app, win32, monkeypatch):
+    order = []
+    app.thread = mock.Mock()
+    app.thread.stop.side_effect = lambda: order.append("stop")
+    win32.show_windows.side_effect = lambda h: order.append(("show", list(h)))
+    win32.running.return_value = {A: {5}}  # still running: the scan keeps its state
+    monkeypatch.setattr(main.ui, "Tray", mock.Mock())
+    monkeypatch.setattr(main.messagebox, "showwarning", mock.Mock())
+    monkeypatch.setattr(app.idle, "check", lambda: False)
+    monkeypatch.setattr(main.watcher, "session_locked", lambda: False)
+    reveal(app, A, 7)
+    app.prompt.dismiss()
+    app.prompt = None
+    assert cfgmod.load_hidden_windows() == [7]
+    app._quitting = True  # what a correct Quit PIN sets before root.quit()
+    app.root.after(50, app.root.quit)
+    assert app.run() == 0
+    assert order == ["stop", ("show", [7])]
+    assert app.states[A].hidden == [] and cfgmod.load_hidden_windows() == []
+    main.ui.Tray.return_value.stop.assert_called_once()
+
+
+def test_unreadable_settings_never_offer_a_fresh_setup(root, tmp_path, monkeypatch):
+    """A new setup would let whoever is at the keyboard choose a new PIN."""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    path = cfgmod.config_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(main.messagebox, "showerror", mock.Mock())
+    monkeypatch.setattr(main.ui, "run_setup", mock.Mock(side_effect=AssertionError))
+    monkeypatch.setattr(main, "App", mock.Mock(side_effect=AssertionError))
+    assert main.run(root) == 1
+    main.messagebox.showerror.assert_called_once()
+    assert path.read_text(encoding="utf-8") == "{not json"  # left for the user
+
+
+def test_cover_close_button_asks_apps_that_waited_with_one_try(two, win32):
+    two.overlay = mock.Mock()
+    two.cover_keys = [A]
+    reveal(two, B, 20)  # a close-mode app shows a window while the screen is covered
+    assert two.prompt is None and two.waiting == [B]
+    two._cover_close()
+    two._close_async.assert_called_once_with(A)
+    assert isinstance(two.prompt, ui.PinDialog) and two.waiting == [B]
+    assert two.prompt.panel._on_wrong is not None
+    assert "A wrong PIN closes Closer" in two.prompt.panel.prompt_label.cget("text")
+    enter_pin(two.prompt, "0000")
+    assert two._close_async.call_args_list == [mock.call(A), mock.call(B)]
+
+
+# --- final review fixes ------------------------------------------------------------
+
+def _open_windows(win32, monkeypatch, windows, minimized=()):
+    win32.app_windows.side_effect = lambda pids, include_hidden=False, main_only=False: list(windows)
+    monkeypatch.setattr(main.watcher, "is_minimized", lambda h: h in minimized)
+
+
+def test_app_closed_to_the_tray_locks_again(app, win32, monkeypatch):
+    """Discord/Signal/Telegram keep running after X: that still locks them."""
+    clock = [1000.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+    app._unlock(A)
+    win32.running.return_value = {A: {5}}
+    _open_windows(win32, monkeypatch, [10])
+    app._scan()
+    assert app.states[A].unlocked
+    _open_windows(win32, monkeypatch, [])  # window closed, process still running
+    app._scan()
+    clock[0] += app.RELOCK_AFTER_S + 0.1
+    app._scan()
+    assert not app.states[A].unlocked and app.registry.is_locked(A)
+
+
+def test_minimizing_the_last_window_locks_the_app(app, win32, monkeypatch):
+    """Otherwise starting the app again would open a new window without a PIN."""
+    clock = [1000.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+    app._unlock(A)
+    win32.running.return_value = {A: {5}}
+    _open_windows(win32, monkeypatch, [10])
+    app._scan()
+    _open_windows(win32, monkeypatch, [10], minimized={10})
+    app._scan()
+    clock[0] += app.RELOCK_AFTER_S + 0.1
+    app._scan()
+    assert app.registry.is_locked(A)
+    win32.hide_windows.assert_not_called()  # a locked minimized window stays on the taskbar...
+
+
+def test_minimized_window_keeps_its_taskbar_button_when_app_relocks(app, win32, monkeypatch):
+    monkeypatch.setattr(app.minimize, "pending", lambda: {10: A})
+    win32.running.return_value = {A: {5}}
+    _open_windows(win32, monkeypatch, [10], minimized={10})
+    app._scan()  # app is locked; its minimize-locked window must not be hidden
+    win32.hide_windows.assert_called_once_with([])
+
+
+def test_app_that_never_showed_a_window_is_not_relocked(app, win32, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+    app._unlock(A)
+    win32.running.return_value = {A: {5}}
+    _open_windows(win32, monkeypatch, [])
+    for _ in range(3):
+        app._scan()
+        clock[0] += app.RELOCK_AFTER_S
+    assert app.states[A].unlocked  # still starting up (e.g. splash, slow launch)
+
+
+def test_same_app_twice_after_an_update_does_not_crash_start(tmp_path, monkeypatch, record):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    new = tmp_path / "Disc" / "app-1.0.10"
+    new.mkdir(parents=True)
+    (new / "Disc.exe").write_bytes(b"MZ")
+    old = str(tmp_path / "Disc" / "app-1.0.9" / "Disc.exe")  # folder removed by the update
+    cfg = cfgmod.Config(apps=[cfgmod.AppSpec(name="Disc", exe_path=str(new / "Disc.exe")),
+                              cfgmod.AppSpec(name="Disc (old)", exe_path=old)], pin=record)
+    main._refresh_versioned_paths(cfg)
+    assert [a.name for a in cfg.apps] == ["Disc"]
+    assert [a.name for a in cfgmod.load().apps] == ["Disc"]
+
+
+def test_persist_never_raises_on_an_invalid_config(record, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    cfg = cfgmod.Config(apps=[], pin=record)  # invalid: no apps
+    main._persist(cfg)  # logged, not raised (it runs during PIN attempts)
