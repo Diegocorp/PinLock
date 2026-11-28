@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="PinLock: put any Windows app behind a PIN" width="100%">
+</p>
+
 # PinLock
 
 PinLock puts the Windows apps you choose behind a PIN. It sits in the tray,
