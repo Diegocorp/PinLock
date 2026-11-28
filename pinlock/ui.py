@@ -39,14 +39,6 @@ def short_name(name: str, limit: int = 24) -> str:
     return name if len(name) <= limit else name[:limit - 1].rstrip() + "…"
 
 
-def _center(win: tk.Toplevel) -> None:
-    win.update_idletasks()
-    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
-    x = (win.winfo_screenwidth() - w) // 2
-    y = (win.winfo_screenheight() - h) // 3
-    win.geometry(f"+{max(0, x)}+{max(0, y)}")
-
-
 def _bring_to_front(win: tk.Toplevel) -> None:
     if win.state() != "normal":
         win.deiconify()  # the prompt may have been minimized (e.g. Win+D)
@@ -120,9 +112,29 @@ def _footer(parent: tk.Misc) -> ttk.Frame:
 
 
 def _dialog(win: tk.Toplevel, title: str) -> None:
+    """Start building a dialog - hidden, so it appears once, complete."""
+    win.withdraw()
     win.title(title)
     win.resizable(False, False)
     theme.themed_window(win)
+
+
+def _show(win: tk.Toplevel) -> None:
+    """Lay out the finished dialog while hidden, then show it in one go:
+    centred, with its title bar already dark or light, and in front."""
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    x = (win.winfo_screenwidth() - w) // 2
+    y = (win.winfo_screenheight() - h) // 3
+    win.geometry(f"+{max(0, x)}+{max(0, y)}")
+    try:
+        win.attributes("-alpha", 0.0)  # mapped but invisible: the frame exists...
+        win.deiconify()
+        win.update_idletasks()
+        theme.title_bar(win)  # ...so the title bar can be set before anyone sees it
+    finally:
+        win.attributes("-alpha", 1.0)
+    _bring_to_front(win)
 
 
 # --- PIN ------------------------------------------------------------------------
@@ -272,8 +284,7 @@ class PinDialog(tk.Toplevel):
                               on_wrong=self._cancel if fail_on_wrong else None)
         self.panel.grid(sticky="nsew")
         self.bind("<Escape>", lambda _e: self._cancel())
-        _center(self)
-        _bring_to_front(self)
+        _show(self)
         self.panel.focus_entry()
 
     def bring_to_front(self) -> None:
@@ -627,8 +638,7 @@ class SetupDialog(tk.Toplevel):
 
         self.bind("<Return>", lambda _e: self._save())
         self.bind("<Escape>", lambda _e: self._cancel())
-        _center(self)
-        _bring_to_front(self)
+        _show(self)
         self.pin_entry.focus_set()
 
     def _refresh_list(self, select: int | None = None) -> None:
@@ -838,8 +848,7 @@ class AppEditDialog(tk.Toplevel):
         self.bind("<Return>", lambda _e: self._ok())
         self.bind("<Escape>", lambda _e: self.destroy())
         self._refresh_notes()
-        _center(self)
-        _bring_to_front(self)
+        _show(self)
         self.grab_set()
 
     def _change(self) -> None:
@@ -957,8 +966,7 @@ class AppPicker(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Return>", lambda _e: self._ok())
         self._fill()
-        _center(self)
-        _bring_to_front(self)
+        _show(self)
         self.grab_set()
 
     def _placeholder(self, entry: ttk.Entry, text: str) -> None:

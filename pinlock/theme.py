@@ -351,35 +351,39 @@ class Theme:
 
     def _draw(self) -> dict[str, object]:
         p, px = self.palette, self.px
-        b, r = px(22), px(4)
+        # Big source images: ttk tiles an element image's middle to fill the
+        # widget, and every tile is an alpha blend - a 22 px image meant
+        # thousands of them per card. Wide, control-height images need one or
+        # two tiles. (The elements' minimum size is set separately.)
+        w, b, r = px(320), px(26), px(4)
         btn = dict(bw=1, bottom_w=1)
         imgs: dict[str, object] = {
-            "btn": _rounded(b, b, r, p.control, border=p.control_border,
+            "btn": _rounded(w, b, r, p.control, border=p.control_border,
                             bottom=p.control_border_bottom, **btn),
-            "btn_hover": _rounded(b, b, r, p.control_hover, border=p.control_border,
+            "btn_hover": _rounded(w, b, r, p.control_hover, border=p.control_border,
                                   bottom=p.control_border_bottom, **btn),
-            "btn_pressed": _rounded(b, b, r, p.control_pressed, border=p.control_border),
-            "btn_disabled": _rounded(b, b, r, p.disabled_fill, border=p.control_border),
-            "btn_focus": _rounded(b, b, r, p.control, border=p.control_border,
+            "btn_pressed": _rounded(w, b, r, p.control_pressed, border=p.control_border),
+            "btn_disabled": _rounded(w, b, r, p.disabled_fill, border=p.control_border),
+            "btn_focus": _rounded(w, b, r, p.control, border=p.control_border,
                                   ring=p.text, ring_w=px(2)),
-            "acc": _rounded(b, b, r, p.accent, border=p.accent),
-            "acc_hover": _rounded(b, b, r, p.accent_hover, border=p.accent_hover),
-            "acc_pressed": _rounded(b, b, r, p.accent_pressed, border=p.accent_pressed),
-            "acc_disabled": _rounded(b, b, r, p.disabled_fill, border=p.control_border),
-            "acc_focus": _rounded(b, b, r, p.accent, border=p.accent, ring=p.text,
+            "acc": _rounded(w, b, r, p.accent, border=p.accent),
+            "acc_hover": _rounded(w, b, r, p.accent_hover, border=p.accent_hover),
+            "acc_pressed": _rounded(w, b, r, p.accent_pressed, border=p.accent_pressed),
+            "acc_disabled": _rounded(w, b, r, p.disabled_fill, border=p.control_border),
+            "acc_focus": _rounded(w, b, r, p.accent, border=p.accent, ring=p.text,
                                   ring_w=px(2)),
-            "field": _rounded(b, b, r, p.field, border=p.field_border, bottom=p.field_line),
-            "field_hover": _rounded(b, b, r, p.field_hover, border=p.field_border,
+            "field": _rounded(w, b, r, p.field, border=p.field_border, bottom=p.field_line),
+            "field_hover": _rounded(w, b, r, p.field_hover, border=p.field_border,
                                     bottom=p.field_line),
-            "field_focus": _rounded(b, b, r, p.field_focus, border=p.field_border,
+            "field_focus": _rounded(w, b, r, p.field_focus, border=p.field_border,
                                     bottom=p.accent, bottom_w=px(2)),
-            "field_disabled": _rounded(b, b, r, p.disabled_fill, border=p.field_border),
-            "card": _rounded(px(24), px(24), px(8), p.surface, border=p.card_border),
-            "panel": _rounded(px(40), px(40), px(10), p.surface, border=p.card_border,
+            "field_disabled": _rounded(w, b, r, p.disabled_fill, border=p.field_border),
+            "card": _rounded(px(480), px(480), px(8), p.surface, border=p.card_border),
+            "panel": _rounded(px(480), px(480), px(10), p.surface, border=p.card_border,
                               corner=p.cover),
-            "tab": _tab(px(24), px(24), p=p, selected=False, hover=False),
-            "tab_hover": _tab(px(24), px(24), p=p, selected=False, hover=True),
-            "tab_selected": _tab(px(24), px(24), p=p, selected=True, hover=False),
+            "tab": _tab(px(240), px(36), p=p, selected=False, hover=False),
+            "tab_hover": _tab(px(240), px(36), p=p, selected=False, hover=True),
+            "tab_selected": _tab(px(240), px(36), p=p, selected=True, hover=False),
         }
         sw, sh = px(40), px(20)
         for state, kw in {"off": {}, "off_hover": {"hover": True},
@@ -423,6 +427,9 @@ class Theme:
             if name in st.element_names():
                 return  # images are updated in place
             spec = [imgs[base]] + [(state, imgs[img]) for state, img in states]
+            if border:  # stretchable: as small as its corners, not the (big) image
+                kw.setdefault("width", 2 * border)
+                kw.setdefault("height", 2 * border)
             st.element_create(name, "image", *spec, border=border, sticky=sticky, **kw)
 
         element("PL.Button.border", "btn", ("disabled", "btn_disabled"),
@@ -567,10 +574,12 @@ class Theme:
         self._paint(win, background)
 
     def _paint(self, win: tk.Misc, background: str | None = None) -> None:
+        """Background now; the title bar once the window exists on screen
+        (a withdrawn Tk window has no frame yet - see ui._show)."""
         try:
             win.configure(background=background or self.palette.surface)  # type: ignore[call-arg]
-            win.update_idletasks()
-            dark_title_bar(win, self.palette.dark)
+            if win.winfo_ismapped():
+                dark_title_bar(win, self.palette.dark)
         except tk.TclError:
             pass
 
@@ -645,6 +654,12 @@ def image(name: str) -> tk.PhotoImage | str:
 def themed_window(win: tk.Misc, **kw: object) -> None:
     if _current is not None:
         _current.window(win, **kw)  # type: ignore[arg-type]
+
+
+def title_bar(win: tk.Misc) -> None:
+    """Dark or light title bar for *win*, matching the theme."""
+    if _current is not None:
+        dark_title_bar(win, _current.palette.dark)
 
 
 def follow_system() -> bool:

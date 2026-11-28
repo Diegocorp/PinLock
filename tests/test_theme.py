@@ -90,3 +90,30 @@ def test_every_view_builds_with_the_theme(themed, root, record, tmp_path, monkey
 def test_make_icon_sizes():
     for size in (16, 32, 64):
         assert ui.make_icon(size).size == (size, size)
+
+
+def test_big_element_images_do_not_make_widgets_big(themed, root):
+    from tkinter import ttk
+    btn = ttk.Button(root, text="OK", style="Accent.TButton")
+    entry = ttk.Entry(root, width=6)
+    root.update_idletasks()
+    assert btn.winfo_reqwidth() < theme.px(200)  # the image is 320 px wide
+    assert entry.winfo_reqheight() < theme.px(60)
+    btn.destroy()
+    entry.destroy()
+
+
+def test_dialogs_are_built_hidden_and_shown_complete(themed, root):
+    shown = []
+    real_show = ui._show
+    def spy(win):
+        shown.append((win.winfo_ismapped(), len(win.winfo_children())))
+        real_show(win)
+    ui._show = spy
+    try:
+        s = ui.SetupDialog(root, ui.SetupDefaults())
+    finally:
+        ui._show = real_show
+    assert shown == [(0, shown[0][1])] and shown[0][1] > 0  # hidden until complete
+    assert s.winfo_ismapped() and float(s.attributes("-alpha")) == 1.0
+    s.dismiss()

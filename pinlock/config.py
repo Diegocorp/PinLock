@@ -424,12 +424,17 @@ def _version_key(name: str) -> list[tuple[int, int, str]]:
 
 def newest_versioned(root: Path, name: str) -> str | None:
     """*name* inside the newest app-<version> folder of *root*, if any."""
+    # The name test comes first and scandir already knows which entries are
+    # folders: a folder such as System32 has thousands of entries, and this
+    # runs for every Start menu shortcut.
     try:
-        versions = [d for d in root.iterdir() if d.is_dir() and VERSIONED_DIR.match(d.name)]
+        with os.scandir(root) as entries:
+            versions = [e.name for e in entries
+                        if VERSIONED_DIR.match(e.name) and e.is_dir()]
     except OSError:
         return None
-    for d in sorted(versions, key=lambda d: _version_key(d.name), reverse=True):
-        exe = d / name
+    for d in sorted(versions, key=_version_key, reverse=True):
+        exe = Path(root) / d / name
         if exe.is_file():
             return str(exe)
     return None
