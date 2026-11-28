@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 
 from pinlock import config as cfgmod
-from pinlock import crypto, main, watchdog, watcher
+from pinlock import crypto, main, theme, watchdog, watcher
 
 PIN = "1234"
 COVER_EXE = r"C:\x\testapp.exe"
@@ -30,6 +30,12 @@ def fake_autostart(monkeypatch):
     monkeypatch.setattr(cfgmod, "autostart_active", lambda *a, **k: state["cmd"] is not None)
     monkeypatch.setattr(cfgmod, "startup_disabled", lambda *a, **k: False)
     return state
+
+
+@pytest.fixture(autouse=True)
+def no_theme(monkeypatch):
+    """Tests use the default look unless they install the theme themselves."""
+    monkeypatch.setattr(theme, "_current", None)
 
 
 @pytest.fixture(autouse=True)

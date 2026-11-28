@@ -57,6 +57,10 @@ from source (see [Development](#development)).
 
 Settings are saved in `%APPDATA%\PinLock\config.json`.
 
+PinLock looks like a Windows 11 app and follows Windows: light or dark mode
+and your accent colour (Settings → Personalization → Colors), switching
+along while it runs.
+
 ## Everyday use
 
 - **Opening a protected app:** open it however you like. Its window is hidden

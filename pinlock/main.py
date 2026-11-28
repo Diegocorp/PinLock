@@ -22,7 +22,7 @@ from tkinter import messagebox
 from typing import Callable
 
 from . import config as cfgmod
-from . import crypto, ui, watcher, watchdog
+from . import crypto, theme, ui, watcher, watchdog
 
 MUTEX_NAME = watchdog.GUARD_MUTEX
 ACTIVATE_EVENT_NAME = watchdog.object_name("Activate")
@@ -445,6 +445,7 @@ class App:
             if self.idle.check():
                 self.lock()
             self._check_windows_lock()
+            theme.follow_system()  # Windows switched between light and dark
         except Exception:
             log_error(traceback.format_exc())
         finally:
@@ -1049,6 +1050,13 @@ def self_test(report: str | None = None) -> int:
         icon.save(io.BytesIO(), format="PNG")  # window icon
         icon.save(io.BytesIO(), format="ICO")  # pystray's tray icon
         tk.Tcl().eval("info patchlevel")  # Tcl runtime present (creates no window)
+        hidden = tk.Tk()  # never shown: the theme draws its images in the bundle
+        try:
+            hidden.withdraw()
+            drawn = theme.Theme(hidden, dark=True)
+            assert drawn.image("logo") and drawn.image("acc") and drawn.image("icon_add")
+        finally:
+            hidden.destroy()
         cfgmod.parse_hotkey(cfgmod.DEFAULT_HOTKEY)
         watcher.get_idle_seconds()
         assert watcher.monitors()
@@ -1088,6 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         root = tk.Tk()
         root.withdraw()
+        theme.install(root)  # Windows 11 look, light or dark like Windows
         root._locker_icon = ui.set_window_icon(root)  # type: ignore[attr-defined]
         if mutex is None:
             messagebox.showinfo(ui.APP_TITLE, "PinLock is already running.", parent=root)
