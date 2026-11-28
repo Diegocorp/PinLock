@@ -22,10 +22,10 @@ from tkinter import messagebox
 from typing import Callable
 
 from . import config as cfgmod
-from . import crypto, ui, watcher
+from . import crypto, ui, watcher, watchdog
 
-MUTEX_NAME = "Local\\PinLock.SingleInstance"
-ACTIVATE_EVENT_NAME = "Local\\PinLock.Activate"
+MUTEX_NAME = watchdog.GUARD_MUTEX
+ACTIVATE_EVENT_NAME = watchdog.object_name("Activate")
 ERROR_ALREADY_EXISTS = 183
 EVENT_MODIFY_STATE = 0x0002
 ASFW_ANY = 0xFFFFFFFF
@@ -142,7 +142,8 @@ def _refresh_versioned_paths(cfg: cfgmod.Config) -> None:
         _persist(cfg)
 
 
-def run(root: tk.Tk, activate_event: int | None = None, *, at_startup: bool = False) -> int:
+def run(root: tk.Tk, activate_event: int | None = None, *, at_startup: bool = False,
+        restarts: int = 0) -> int:
     try:
         cfg = cfgmod.load()
     except cfgmod.ConfigError as exc:
@@ -176,6 +177,11 @@ def run(root: tk.Tk, activate_event: int | None = None, *, at_startup: bool = Fa
     # Right after setup the PIN was just typed: leave open apps alone.
     app = App(root, cfg, guard, activate_event, start_unlocked=just_set_up)
     app.announce = not at_startup  # started by hand: say that PinLock is running
+    app.restarted = restarts > 0
+    try:
+        app.link = watchdog.GuardLink(restarts)
+    except Exception:
+        log_error(traceback.format_exc())
     return app.run()
 
 
@@ -196,6 +202,10 @@ class AppState:
 
 
 NOTIFY_MAX = 255  # Windows limits a notification's text to 256 characters
+
+
+RESTARTED_TEXT = ("PinLock was ended and has started again. Your apps are locked; "
+                  "enter the PIN to use them.")
 
 
 def _announce_text(names: list[str]) -> str:
@@ -223,6 +233,7 @@ class App:
     SCAN_MS = 500  # fallback scan for windows the show hook missed
     START_GRACE_S = 30.0  # time an unlocked app gets to start before it relocks
     RELOCK_AFTER_S = 1.5  # unlocked app with no open window (closed to tray, minimized): relock
+    RECOVER_S = 5.0  # after start: windows a watchdog hid meanwhile are picked up this long
 
     def __init__(self, root: tk.Tk, cfg: cfgmod.Config, guard: crypto.PinGuard,
                  activate_event: int | None = None, *, start_unlocked: bool = False) -> None:
@@ -255,7 +266,10 @@ class App:
         self._windows_locked = False
         self._shut_down = False
         self.announce = False
+        self.restarted = False  # started again by the watchdog after being ended
+        self.link: watchdog.GuardLink | None = None  # keeps a watchdog running
         self._recover = set(cfgmod.load_hidden_windows())  # from a killed earlier run
+        self._recover_until = 0.0
         self._sync_apps(unlocked_new=start_unlocked)
         root.report_callback_exception = self._callback_error  # type: ignore[assignment]
 
@@ -317,12 +331,20 @@ class App:
 
     def run(self) -> int:
         self.thread.start_and_wait()
+        # Guarding from here on: beat the heartbeat the watchdogs watch, and
+        # for a few seconds pick up windows a watchdog hid during a restart.
+        self._recover_until = time.monotonic() + self.RECOVER_S
+        if self.link is not None:
+            try:
+                self.link.start()
+            except Exception:
+                log_error(traceback.format_exc())
         # Arm the polls first, so locking works even while a warning is open.
         self.root.after(self.EVENTS_MS, self._poll_events)
         self.root.after(self.IDLE_MS, self._poll_idle)
         self.root.after(0, self._poll_scan)
         self._start_tray()
-        if self.announce:
+        if self.announce or self.restarted:
             self.root.after(1500, self._announce)
         missing = [a.name for a in self.cfg.apps if cfgmod.check_app_path(a.exe_path)]
         if missing:
@@ -339,7 +361,8 @@ class App:
 
     def _announce(self) -> None:
         if self.tray is not None:
-            self.tray.notify(_announce_text([a.name for a in self.cfg.apps]))
+            self.tray.notify(RESTARTED_TEXT if self.restarted
+                             else _announce_text([a.name for a in self.cfg.apps]))
 
     def _start_tray(self) -> None:
         if self.tray is not None:
@@ -457,6 +480,9 @@ class App:
         running = self.registry.running()
         now = time.monotonic()
         pending = self.minimize.pending()
+        recover = self._recover
+        if now < self._recover_until:
+            recover = recover | set(cfgmod.load_hidden_windows())
         for key, st in self.states.items():
             pids = running.get(key, set())
             if not pids:
@@ -465,10 +491,11 @@ class App:
                     self._app_exited(st)
                 continue
             st.running = True
-            if self._recover:
-                # Windows hidden by a PinLock that was killed: keep them hidden.
+            if recover:
+                # Windows hidden by a PinLock that was killed (or by a
+                # watchdog meanwhile): keep them hidden until the PIN.
                 for hwnd in watcher.app_windows(pids, include_hidden=True):
-                    if hwnd in self._recover and not watcher.is_visible(hwnd):
+                    if hwnd in recover and not watcher.is_visible(hwnd):
                         self._remember_hidden(key, hwnd)
                         self._request(key)
             if key in self._closing:
@@ -850,6 +877,8 @@ class App:
             # can keep the main loop from returning for a while - and give
             # every window back only after the hooks are gone.
             self._quitting = True
+            if self.link is not None:
+                self.link.release()  # a PIN-confirmed Quit: the watchdog lets go
             self._shutdown()
             self.quit()
 
@@ -1041,7 +1070,15 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["--self-test"] and len(args) <= 2:
         return self_test(args[1] if len(args) == 2 else None)
+    if args[:1] == [watchdog.WATCHDOG_FLAG]:
+        return watchdog.watchdog_main(args[1:])
     at_startup = cfgmod.STARTUP_FLAG in args
+    restarts = 0
+    if watchdog.RESTARTED_FLAG in args:
+        try:
+            restarts = max(0, int(args[args.index(watchdog.RESTARTED_FLAG) + 1]))
+        except (IndexError, ValueError):
+            restarts = 1
     _set_dpi_awareness()
     mutex = _acquire_single_instance()
     if mutex is None and (at_startup or _signal_running_instance()):
@@ -1055,7 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
         if mutex is None:
             messagebox.showinfo(ui.APP_TITLE, "PinLock is already running.", parent=root)
             return 0
-        return run(root, activate_event, at_startup=at_startup)
+        return run(root, activate_event, at_startup=at_startup, restarts=restarts)
     except Exception:
         _report_crash(root)
         return 1

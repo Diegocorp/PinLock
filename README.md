@@ -107,6 +107,16 @@ Settings are saved in `%APPDATA%\PinLock\config.json`.
   also unlocks any apps that opened meanwhile.
 - **Starting PinLock again** while it runs does not start a second copy; it
   brings up the PIN prompt for anything hidden.
+- **Ending PinLock in Task Manager** does not unlock anything. PinLock runs
+  as three processes that watch each other: the main one and two watchdogs
+  (each appears twice in Task Manager, so you see `PinLock.exe` six times).
+  If the main one is ended or frozen (for example with "Suspend process" in
+  Resource Monitor), the watchdogs hide every window of your protected apps
+  at once, unlocked ones included, hide any window they open meanwhile,
+  and start PinLock again, which asks for the PIN and shows a notification.
+  If a watchdog is ended or frozen, PinLock replaces it. Only **Quit
+  PinLock…** with the PIN stops them. If PinLock is ended over and over, it
+  waits 30 seconds between restarts; your apps stay hidden meanwhile.
 
 > **Cover mode leaves the app running.** Its memory, network connections and
 > logged-in sessions stay live behind the cover, and anyone who gets around
@@ -118,9 +128,12 @@ Settings are saved in `%APPDATA%\PinLock\config.json`.
 Please be realistic about what this protects against.
 
 - **It is a deterrent, not security.** Anyone using your Windows account can:
-  - quit or kill PinLock in Task Manager; nothing is protected while it is not
-    running (windows it had hidden stay hidden until PinLock runs again or the
-    app is restarted);
+  - stop PinLock by ending or freezing all three of its processes at the
+    same moment (for example `taskkill /F /IM PinLock.exe`, or a script).
+    Ending or freezing them one at a time in Task Manager or Resource Monitor
+    is undone within about a second, but all at once is not. Windows it had
+    hidden stay hidden until PinLock runs again or the app is restarted, but
+    apps opened afterwards are not protected;
   - disable its start at sign-in (Task Manager → Startup apps);
   - edit or delete `config.json`, which resets the wrong-PIN counter or the
     whole setup and thereby the PIN (or brings back the old Mullvad Locker
@@ -183,6 +196,7 @@ All in `%APPDATA%\PinLock\`:
 | `config.json` | Protected apps, settings, the PIN hash (Argon2id, 64 MiB, 3 passes, random 16-byte salt) and the wrong-PIN counter. |
 | `hidden_windows.json` | Windows PinLock hid, so they stay hidden (and can be given back) if PinLock was killed. Deleted when nothing is hidden. |
 | `error.log` | Unexpected errors, if any. Contains no PINs. |
+| `quit` | Written when you quit PinLock with the PIN, so a watchdog that is just starting does not start it again. Deleted at the next start. |
 
 Start at sign-in is the value `PinLock` under
 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -192,11 +206,11 @@ converted on PinLock's first start (Mullvad Browser becomes the first
 protected app). The old `%APPDATA%\MullvadLocker` folder is left as it was;
 you can delete it.
 
-**Forgot your PIN?** Quit PinLock if you can, or end it in Task Manager.
-Delete `%APPDATA%\PinLock\config.json` (and `%APPDATA%\MullvadLocker` if it
-exists), then start PinLock again to run the setup. This is exactly the
-bypass described in Limitations: the file is protected only by your Windows
-account.
+**Forgot your PIN?** Delete `%APPDATA%\PinLock\config.json` (and
+`%APPDATA%\MullvadLocker` if it exists), then end PinLock in Task Manager:
+it starts again with the first setup, where you choose a new PIN (restarting
+Windows does the same). This is exactly the bypass described in Limitations:
+the file is protected only by your Windows account.
 
 ## Building
 
@@ -243,6 +257,7 @@ Code layout (`pinlock/`):
 | `watcher.py` | Win32 via ctypes: processes, windows, idle time, Windows lock state, monitors, hotkey and window hooks. |
 | `ui.py` | tkinter windows (PIN prompt, cover screen, setup/settings, app picker) and the tray icon. |
 | `main.py` | Startup, single instance, and the always-on guard that ties it together. |
+| `watchdog.py` | The two watchdog processes (heartbeats in shared memory) that hide the apps and restart the guard if it is ended or frozen, and that the guard keeps running in turn. |
 
 Dependencies: `argon2-cffi` (PIN hashing), `pystray` and `Pillow` (tray
 icon). Everything else is the Python standard library. The installer script

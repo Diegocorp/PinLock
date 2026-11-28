@@ -229,6 +229,32 @@ def load_hidden_windows(path: Path | None = None) -> list[int]:
     return [h for h in data if _is_int(h) and h > 0]
 
 
+def quit_flag_path() -> Path:
+    return config_dir() / "quit"
+
+
+def write_quit_flag(pid: int) -> None:
+    """PinLock (process *pid*) was quit with the PIN: its watchdogs, even one
+    that is still starting, must not start it again."""
+    path = quit_flag_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(int(pid)), encoding="utf-8")
+
+
+def read_quit_flag() -> int | None:
+    try:
+        return int(quit_flag_path().read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def clear_quit_flag() -> None:
+    try:
+        quit_flag_path().unlink()
+    except FileNotFoundError:
+        pass
+
+
 def clear_hidden_windows(path: Path | None = None) -> None:
     try:
         (path or hidden_state_path()).unlink()

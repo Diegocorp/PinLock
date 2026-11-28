@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 
 from pinlock import config as cfgmod
-from pinlock import crypto, main, watcher
+from pinlock import crypto, main, watchdog, watcher
 
 PIN = "1234"
 COVER_EXE = r"C:\x\testapp.exe"
@@ -30,6 +30,14 @@ def fake_autostart(monkeypatch):
     monkeypatch.setattr(cfgmod, "autostart_active", lambda *a, **k: state["cmd"] is not None)
     monkeypatch.setattr(cfgmod, "startup_disabled", lambda *a, **k: False)
     return state
+
+
+@pytest.fixture(autouse=True)
+def no_spawn(monkeypatch):
+    """Never start a real PinLock process (watchdog or guard) from a test."""
+    spawn = mock.Mock(return_value=True)
+    monkeypatch.setattr(watchdog, "spawn", spawn)
+    return spawn
 
 
 @pytest.fixture()

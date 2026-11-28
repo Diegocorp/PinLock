@@ -3,6 +3,12 @@
 import sys
 import traceback
 
+if sys.argv[1:2] == ["--watchdog"]:
+    # A watchdog: start fast, without loading the user interface.
+    from pinlock.watchdog import watchdog_main
+
+    sys.exit(watchdog_main(sys.argv[2:]))
+
 try:
     from pinlock.main import main
 except BaseException:
